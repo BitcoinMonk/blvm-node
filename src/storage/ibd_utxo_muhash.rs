@@ -125,6 +125,33 @@ pub(crate) fn apply_snapshot_coin(
     }
 }
 
+/// Mainnet blocks whose coinbase a later block repeats (BIP30), as block hashes in display order.
+/// Core's coin stats index leaves their coinbase outputs out of the UTXO set hash.
+const BIP30_OVERWRITTEN_COINBASE_BLOCKS: [(u64, &str); 2] = [
+    (
+        91_722,
+        "00000000000271a2dc26e7667f8419f2e15416dc6955e5a6c6cdf3f2574dd08e",
+    ),
+    (
+        91_812,
+        "00000000000af0aed4792b1acee3d966af36cf5def14935db8de83d6f9306f2f",
+    ),
+];
+
+/// True when this block's coinbase outputs stay out of the UTXO set hash, as in Core.
+fn coinbase_left_out_of_muhash(height: u64, header: &blvm_protocol::BlockHeader) -> bool {
+    BIP30_OVERWRITTEN_COINBASE_BLOCKS
+        .iter()
+        .any(|&(overwritten_height, display_hash)| {
+            if overwritten_height != height {
+                return false;
+            }
+            let mut hash = blvm_protocol::block::block_header_hash(header);
+            hash.reverse();
+            hex::encode(hash) == display_hash
+        })
+}
+
 fn utxo_muhash_preimage(op: &blvm_protocol::types::OutPoint, utxo: &UTXO) -> Vec<u8> {
     serialize_coin_for_muhash(
         &op.hash,
@@ -195,12 +222,16 @@ fn fold_block_engine_muhash_with<'a, F>(
     use crate::storage::ibd_engine::types::outpoint_to_output_key;
     use blvm_protocol::transaction::is_coinbase;
 
+    let skip_coinbase = coinbase_left_out_of_muhash(height, &block.header);
     for (ti, tx) in block.transactions.iter().enumerate() {
         if ti >= tx_ids.len() {
             break;
         }
         let tx_id = tx_ids[ti];
         let is_cb = is_coinbase(tx);
+        if is_cb && skip_coinbase {
+            continue;
+        }
         for (oi, out) in tx.outputs.iter().enumerate() {
             if crate::storage::ibd_engine::types::is_provably_unspendable(
                 out.script_pubkey.as_ref(),
@@ -277,12 +308,16 @@ fn fold_block_engine_muhash_flat_with<'a, F>(
 {
     use crate::storage::ibd_engine::types::outpoint_to_output_key;
 
+    let skip_coinbase = coinbase_left_out_of_muhash(height, flat.header());
     for (ti, tx) in flat.txs().enumerate() {
         if ti >= tx_ids.len() {
             break;
         }
         let tx_id = tx_ids[ti];
         let is_cb = tx.is_coinbase();
+        if is_cb && skip_coinbase {
+            continue;
+        }
         for (oi, out) in tx.outputs().enumerate() {
             let script = out.script_pubkey();
             if crate::storage::ibd_engine::types::is_provably_unspendable(script) {
@@ -474,6 +509,78 @@ mod snapshot_muhash_tests {
         assert_ne!(mh.clone().finalize(), empty);
         apply_snapshot_coin(&mut mh, &outpoint, &utxo, false);
         assert_eq!(mh.finalize(), empty);
+    }
+}
+
+#[cfg(test)]
+mod bip30_overwritten_coinbase_tests {
+    use super::*;
+
+    /// Raw 80-byte headers of mainnet blocks 91,722 and 91,812.
+    const HEADER_91722: &str = "0100000042ba7629c32525ff7c74ca323fdc4c6d5b5c4410901aeb4f04300a000000000068b45f58b674e94eb881cd67b04c2cba07fe5552dbf1d5385637b0d4073dbfe3c89fdf4c56720e1ba67373ee";
+    const HEADER_91812: &str = "010000000f362bdc16f2f880097c71fd3296c01b835c8b034e4d2939e8af02000000000065a62f2f6b9102d6eb5eee95be5ec3fcdfa27cf2117deeebefc6be53761d99499423e04c56720e1bb4518a45";
+
+    fn header(raw_hex: &str) -> blvm_protocol::BlockHeader {
+        blvm_protocol::serialization::block::deserialize_block_header(
+            &hex::decode(raw_hex).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Fold a one-coinbase block with this header at `height`, through both fold paths.
+    fn fold_coinbase_block(
+        header: blvm_protocol::BlockHeader,
+        height: u64,
+    ) -> ([u8; 32], [u8; 32]) {
+        let coinbase = blvm_protocol::Transaction {
+            version: 1,
+            inputs: blvm_protocol::tx_inputs![blvm_protocol::TransactionInput {
+                prevout: blvm_protocol::OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffff_ffff,
+                },
+                script_sig: vec![0x01, 0x01],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: blvm_protocol::tx_outputs![blvm_protocol::TransactionOutput {
+                value: 50_0000_0000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let block = blvm_protocol::Block {
+            header,
+            transactions: vec![coinbase].into(),
+        };
+        let bytes =
+            blvm_protocol::serialization::block::serialize_block_with_witnesses(&block, &[], false);
+        let flat = blvm_primitives::FlatBlock::parse(std::sync::Arc::from(bytes)).unwrap();
+        let tx_ids = [[3u8; 32]];
+        let mut owned = MuHash3072::new();
+        fold_block_engine_muhash_with(&block, &tx_ids, height, &mut owned, |_| None);
+        let mut flat_acc = MuHash3072::new();
+        fold_block_engine_muhash_flat_with(&flat, &tx_ids, height, &mut flat_acc, |_| None);
+        (owned.finalize(), flat_acc.finalize())
+    }
+
+    #[test]
+    fn overwritten_coinbases_stay_out_of_the_muhash() {
+        let empty = MuHash3072::new().finalize();
+        for (raw, height) in [(HEADER_91722, 91_722), (HEADER_91812, 91_812)] {
+            assert_eq!(
+                fold_coinbase_block(header(raw), height),
+                (empty, empty),
+                "the coinbase of block {height} must not enter the MuHash"
+            );
+        }
+    }
+
+    #[test]
+    fn other_coinbases_enter_the_muhash() {
+        let empty = MuHash3072::new().finalize();
+        let (owned, flat) = fold_coinbase_block(header(HEADER_91722), 91_723);
+        assert_ne!(owned, empty);
+        assert_eq!(owned, flat);
     }
 }
 
