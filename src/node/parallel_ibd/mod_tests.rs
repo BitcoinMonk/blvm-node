@@ -5450,6 +5450,27 @@ mod invalid_block_marking_c2_tests {
         assert!(crate::storage::ibd_autorepair::ibd_utxo_repair_flag_present(dir.path()));
     }
 
+    /// A fold that saw a spend holds the same set as the live scan in other running-state
+    /// bytes; the integrity check still has to see them as equal.
+    #[test]
+    fn fold_with_a_spend_matches_the_live_set() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, _) = one_coin_engine(dir.path());
+        let live = db.live_set_muhash_bytes().unwrap();
+        let live: [u8; blvm_muhash::MUHASH_RUNNING_STATE_BYTES] = live.try_into().unwrap();
+        let spent_coin = [9u8; 40];
+        let mut fold = blvm_muhash::MuHash3072::deserialize_running_state(&live);
+        fold.insert_mut(&spent_coin);
+        fold.remove_mut(&spent_coin);
+        let fold = fold.serialize_running_state();
+        assert_ne!(
+            fold, live,
+            "the fold must differ from the live scan in bytes"
+        );
+        assert!(db.live_muhash_matches(&fold));
+        assert!(db.missing_input_muhash_corroborated(Some(&fold)));
+    }
+
     #[test]
     fn spill_after_seal_marks_unknown_spend_invalid() {
         use crate::node::parallel_ibd::{ConsensusBlockInvalid, should_mark_block_invalid};

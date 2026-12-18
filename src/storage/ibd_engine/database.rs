@@ -1139,11 +1139,22 @@ impl UtxoDatabase {
     }
 
     /// True when the live set hashes to `expected` (a MuHash3072 running state).
+    ///
+    /// Compares finalized hashes: a fold that saw spends carries a denominator, so the
+    /// same set has other running-state bytes than the live scan.
     pub fn live_muhash_matches(&self, expected: &[u8]) -> bool {
-        match self.live_set_muhash_bytes() {
-            Ok(bytes) => bytes.as_slice() == expected,
-            Err(_) => false,
-        }
+        use blvm_muhash::{MUHASH_RUNNING_STATE_BYTES, MuHash3072};
+        let Ok(expected) = <&[u8; MUHASH_RUNNING_STATE_BYTES]>::try_from(expected) else {
+            return false;
+        };
+        let Ok(live) = self.live_set_muhash_bytes() else {
+            return false;
+        };
+        let Ok(live) = <&[u8; MUHASH_RUNNING_STATE_BYTES]>::try_from(live.as_slice()) else {
+            return false;
+        };
+        MuHash3072::deserialize_running_state(live).finalize()
+            == MuHash3072::deserialize_running_state(expected).finalize()
     }
 
     /// Drop one live Add. Simulates a torn index entry. Test-only.
