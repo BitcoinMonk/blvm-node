@@ -1514,6 +1514,16 @@ impl Storage {
         Ok(())
     }
 
+    /// Chainwork of the validated tip. Rows are sparse during IBD, so a missing row is
+    /// summed from stored headers back to the last row or genesis.
+    pub fn tip_chainwork(&self) -> Result<blvm_consensus::pow::U256> {
+        let (tip_hash, tip_height) = self.chain().get_tip_hash_and_height()?;
+        if let Some(work) = self.chain().get_chainwork(&tip_hash)? {
+            return Ok(work);
+        }
+        Ok(self.cumulative_chainwork_at(tip_height, tip_hash)?.0)
+    }
+
     /// Chainwork through `height`, plus that block's own proof (for the work cache).
     /// `walked` is how many headers were summed because their chainwork was missing.
     ///

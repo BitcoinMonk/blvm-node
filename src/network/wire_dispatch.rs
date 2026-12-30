@@ -51,6 +51,24 @@ pub(crate) fn chunk_inventory<T: Clone>(items: Vec<T>, max_len: usize) -> Vec<Ve
     items.chunks(max_len).map(|chunk| chunk.to_vec()).collect()
 }
 
+/// Core's getheaders gate: no tip, or tip work below the network's minimum chain work.
+/// An unreadable tip counts as below, as Core treats a missing active tip.
+pub(crate) fn active_chain_below_minimum_work(storage: &crate::storage::Storage) -> bool {
+    let Ok(Some(info)) = storage.chain().load_chain_info() else {
+        return true;
+    };
+    let minimum = blvm_consensus::pow::U256::from_u128(
+        crate::config::minimum_chain_work_for_network(&info.chain_params.network),
+    );
+    if minimum.is_zero() {
+        return false;
+    }
+    match storage.tip_chainwork() {
+        Ok(work) => work < minimum,
+        Err(_) => true,
+    }
+}
+
 fn block_hash_from_header(header: &BlockHeader) -> [u8; 32] {
     crate::storage::hashing::header_double_sha256(header)
 }
@@ -786,6 +804,24 @@ impl NetworkManager {
                         .await;
                 }
                 if let Some(storage) = self.storage().as_ref() {
+                    // As Core: below minimum chain work, answer with empty headers so the peer
+                    // moves on without marking us unresponsive, and a syncing node does not
+                    // upload thousands of headers to every peer that connects.
+                    if active_chain_below_minimum_work(storage) {
+                        debug!(
+                            "GetHeaders from {}: active chain below minimum chain work, sending empty headers",
+                            peer_addr
+                        );
+                        let msg = ProtocolMessage::Headers(HeadersMessage {
+                            headers: Vec::new(),
+                        });
+                        if let Ok(wire) = ProtocolParser::serialize_message(&msg)
+                            && let Err(e) = self.send_to_peer(peer_addr, wire).await
+                        {
+                            warn!("Failed to send empty Headers to {}: {}", peer_addr, e);
+                        }
+                        return Ok(());
+                    }
                     let max = self.protocol_limits().max_headers_results.max(1);
                     match storage.blocks().build_headers_response(
                         &getheaders.block_locator_hashes,
@@ -1517,5 +1553,61 @@ mod ibd_refusal_tests {
         assert!(!super::block_getdata_is_historical_download(1));
         assert!(!super::block_getdata_is_historical_download(16));
         assert!(super::block_getdata_is_historical_download(17));
+    }
+}
+
+#[cfg(test)]
+mod getheaders_minimum_work_tests {
+    use super::active_chain_below_minimum_work;
+    use crate::storage::Storage;
+    use crate::storage::chainstate::ChainParams;
+    use blvm_consensus::pow::U256;
+
+    fn genesis_header() -> blvm_protocol::BlockHeader {
+        blvm_consensus::block::genesis_block(blvm_protocol::types::Network::Mainnet)
+            .header
+            .clone()
+    }
+
+    fn storage_on(network: &str) -> (tempfile::TempDir, Storage) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        let params = ChainParams {
+            network: network.to_string(),
+            ..ChainParams::default()
+        };
+        storage
+            .chain()
+            .initialize_with_params(&genesis_header(), params)
+            .unwrap();
+        (dir, storage)
+    }
+
+    #[test]
+    fn a_mainnet_chain_at_genesis_is_below_minimum_work() {
+        let (_dir, storage) = storage_on("mainnet");
+        assert!(active_chain_below_minimum_work(&storage));
+    }
+
+    #[test]
+    fn a_mainnet_tip_with_minimum_work_serves_headers() {
+        let (_dir, storage) = storage_on("mainnet");
+        let (tip, _) = storage.chain().get_tip_hash_and_height().unwrap();
+        let minimum = U256::from_u128(crate::config::minimum_chain_work_for_network("mainnet"));
+        storage.chain().store_chainwork(&tip, minimum).unwrap();
+        assert!(!active_chain_below_minimum_work(&storage));
+    }
+
+    #[test]
+    fn regtest_has_no_minimum_work() {
+        let (_dir, storage) = storage_on("regtest");
+        assert!(!active_chain_below_minimum_work(&storage));
+    }
+
+    #[test]
+    fn storage_without_a_chain_is_below_minimum_work() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Storage::new(dir.path()).unwrap();
+        assert!(active_chain_below_minimum_work(&storage));
     }
 }
